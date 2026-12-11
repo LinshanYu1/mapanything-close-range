@@ -1,329 +1,222 @@
-# MapAnything 近距离测距项目
+# Close-Range Metric Distance with MapAnything
 
-## 统一安装依赖（Mac）
+CS541 team project: RGB-only distance measurement with lightweight adapters on a frozen pretrained MapAnything model.
 
-项目使用 pip 管理依赖，版本记录在 `requirements-macos-py312.txt`。
-该文件来自已通过测试的 Python 3.12 环境快照，不是所有平台通用的锁文件。
-本地修改后的模型代码从 `third_party` 加载，不使用旧项目路径。
+Given one or more photographs of a static scene, the model predicts metric 3D point maps. We measure the Euclidean distance between two annotated endpoints in the reference image. Ground-truth distances supervise training and evaluation; they are **not inputs to inference** and are not used for test-time scale alignment.
+
+The project implements scale correction (A), view-level attention bias (B), joint adaptation (AB), scene-level mixed-data training, and accuracy and cross-view subset stability evaluation.
+
+## 1. Model and training objective
+
+```text
+RGB views → frozen image encoder → info sharing → prediction heads → metric point maps
+                                      ↑                  ↑
+                            B: view attention bias    A: scale correction
+                                                                  ↓
+                                               reference endpoints → distance
+```
+
+**Module A — input-conditioned scale correction.** A reads global scale tokens and fused local patch features. A query derived from the global feature attends to local features; an MLP predicts a scalar log correction. The factor `exp(z)` multiplies the predicted scale before metric geometry is formed in `MapAnything.downstream_head`. The final layer is zero-initialized, so the initial factor is 1. One factor is shared across views in an input group. Implementation: `src/close_range/models/scale_correction.py` and the hook in `third_party/map-anything/mapanything/models/mapanything/model.py`.
+
+**Module B — view-level attention bias.** B pools patch tokens within each view and applies LayerNorm and an MLP. Scores are centered across the group's views and added to attention **logits**, before softmax, in global cross-view attention. Patch/register key tokens share their view's score; extra global tokens receive zero bias. This does not directly add scores to image features. With one view, the centered score is zero. Implementation: `src/close_range/models/view_fusion.py` and modified attention code in `third_party/uniception/`.
+
+**One scene, several groups, one optimizer update.** Every group retains the reference image. For N > 1 images, the dataset samples `min(N - 1, 3)` distinct groups from the `2^(N-1) - 1` nonempty support subsets. Group size varies; the cap of three limits the number of groups, not images per group. Training groups change with the epoch; validation groups remain fixed. Single-image scenes use one group.
+
+For group g, endpoint pair k, predicted distance d[g,k], and target y[k]:
+
+```text
+L_distance    = mean over groups/pairs of (log(d[g,k]) - log(y[k]))²
+L_consistency = mean over distinct group pairs/pairs of
+                (log(d[g,k]) - log(d[h,k]))²
+L_total       = L_distance + lambda * L_consistency
+```
+
+The consistency term is zero with only one group. Each group is supervised separately; distances are not averaged into one answer before supervision. Main runs use lambda=0 for A and 0.1 for B/AB. Original model weights remain frozen; only selected adapters are updated. A uses a direct backward pass. B/AB recompute groups individually and accumulate gradients before one scene-level update to reduce peak memory. Frozen encoder features are cached per image in a process-local temporary directory; fusion outputs are not cached.
+
+## 2. Repository layout
+
+| Path | Purpose |
+|---|---|
+| `src/close_range/models/` | A/B adapters and portable adapter weight loading |
+| `src/close_range/training/` | Dataset, loss, trainer, encoder cache, checkpoints |
+| `src/close_range/data_split.py` | Mixed-source grouping and leakage checks |
+| `src/close_range/evaluation/` | Test inference, accuracy summaries, subset stability |
+| `scripts/phone/`, `scripts/graspnet/`, `scripts/tartanair/` | Source-specific data preparation |
+| `scripts/tools/` | Split generation, staged training/evaluation, checks |
+| `configs/` | Fixed train/validation/test manifest lists |
+| `third_party/` | Vendored model code, including adapter integration changes |
+| `tests/` | Automated checks |
+| `docs/` | Additional implementation notes; some are in Chinese |
+
+The source ZIP excludes Git history, datasets, trained weights, caches, and generated predictions. These must be supplied separately when reproducing experiments. Retain the vendored code and its license files; replacing it with an unmodified upstream installation removes the adapter hooks.
+
+## 3. Installation
+
+Run commands from the project root. The tested local setup uses Python 3.12 on macOS:
 
 ```bash
-# 在项目根目录运行；需要已有 Python 3.12
 bash scripts/tools/setup_env.sh
 source .venv/bin/activate
 python scripts/tools/check_environment.py
 ```
 
-没有 `python3.12` 命令时，可通过 `PYTHON312_BIN` 指定已有 Python 3.12 解释器。
-脚本只创建/更新项目 `.venv`，不改系统 Python。已有非 3.12 的 `.venv` 会报错，不会删除它。
-PyCharm 的项目解释器选择本项目 `.venv/bin/python`；安装与运行必须使用同一个环境。
-依赖安装包含 OpenCV（cv2）、jaxtyping、PyTorch 和上游依赖，不需要逐个补包。
-不要同时安装 `opencv-python` 和 `opencv-python-headless`；本项目使用后者。
-`check_environment.py` 只检查依赖和本地代码来源，不证明数据划分或训练已经就绪。
-Colab/CUDA 环境需单独确认 PyTorch 与 CUDA 版本，不直接套用这个 Mac 快照。
+Set `PYTHON312_BIN` if Python 3.12 is installed at a custom path. The setup script creates a project virtual environment and installs `requirements-macos-py312.txt`. This file is a **macOS environment snapshot**, not a universal CUDA/Colab lock file. For NVIDIA systems, install a compatible PyTorch/CUDA environment and the project dependencies, including the editable vendored MapAnything package; run the environment check before training. Do not assume the Mac pins are suitable for every platform.
 
+The wrapper `bash scripts/local.sh ...` selects the project interpreter, sets import paths and cache directories, then runs Python. Use `PYTHON_BIN` to override the interpreter. Commands below use `--device mps`; use `cuda` for a compatible NVIDIA GPU or `cpu` for CPU execution.
 
-本项目使用预训练 MapAnything，根据同一静态场景的一张或多张照片预测三维点图，再计算人工指定的两个表面点 A、B 之间的直线距离，与尺子实测距离比较。
+The base model is `facebook/map-anything`, pinned by `REVISION` in `src/close_range/common.py`. First use may download base weights and the DINOv2 encoder. `HF_HOME` and `TORCH_HOME` control their caches. Adapter exports do not contain the full base model, so base weights must remain available locally or be downloaded.
 
-当前已实现 M0 baseline 的数据准备、参考图选点、单图/多图推理和距离评估。模型改动 A/B、微调训练尚未实现。
+## 4. Prepare or restore data
 
-## 按场景目录批量测试（推荐入口）
-
-预处理完成后只需指定图片父目录，不必逐个指定场景，也不必手动选择 single/multi：
-
-```bash
-bash scripts/local.sh scripts/predict_directory.py --input data/processed/phone
-```
-
-也可使用绝对路径，例如本机：
-
-```bash
-bash scripts/local.sh scripts/predict_directory.py --input data/processed/phone
-```
-
-程序按名称排序遍历父目录的直接子目录，每个子目录是一组场景。一张图片自动单图预测，两张及以上自动联合预测；不同场景不会混在一起。支持图片直接放在场景目录，或放在该场景的 images 子目录（不能同时两处放图）。输入必须是已预处理的图片，不能直接传 raw。
-
-默认自动查找 `data/manifests/<父目录名>/<场景名>.json`，例如 phone/scene-001.json；已有清单的图片必须与目录一致，否则该场景报错，不会悄悄漏掉新图片。清单保持其参考图设定；没有清单时按图片文件名选第一张参考图，只预测、不猜标签。当前评分仍针对参考图上的标注点对，不会自动标注其他视角。
-
-整批只加载一次模型。存在有效标注时自动评分；没有标注则保存三维预测并标明未评分；标签异常会记录 evaluation_failed。失败场景写入汇总并继续下一组，若有失败最终退出码为 1。
-
-输出自动创建 `outputs/batch_<时间戳>/`：
-
-```text
-batch_<时间戳>/
-├── summary.csv             # 所有场景的状态和各点对距离/误差
-├── summary.json
-├── scene-001/              # 本场景预测、run.json、metrics 等
-└── scene-002/
-```
-
-可选参数：`--output outputs/批次名` 指定新的输出目录；`--device cuda` 使用 NVIDIA GPU；`--manifests-dir 路径` 指定自定义清单目录；`--check-only` 仅检查输入并生成检查汇总，不加载模型。输出目录存在则拒绝覆盖。
-
-例如测试 GraspNet 已处理目录：
-
-```bash
-bash scripts/local.sh scripts/predict_directory.py --input data/processed/graspnet
-```
-
-下方的单场景命令保留用于诊断或专门进行单图/多图对照，日常批量测试优先使用本入口。
-
-## 一、先理解三个不同的东西
-
-- **实测距离**：用尺子量出来的答案，填写在 `distances.conf`。可写 `cm`、`mm`、`m`、`in` 单位，不写单位按 inch。
-- **点位标注**：在图片窗口中点击 A、B，告诉程序测哪两个位置。脚本保存的是像素坐标，不会从点击行为得知真实距离。
-- **预测距离**：模型先预测整张图的三维点位置，评估脚本再取出 A、B 对应的三维坐标计算距离。
-
-模型预测时不读取实测距离，也不使用真实距离校正尺度。
-
-## 二、当前可运行的流程
-
-```text
-固定物体，选定两个物理端点并量尺
-                ↓
-拍摄同一场景的多视角原图，填写 distances.conf
-                ↓
-phone/prepare.py：统一方向、RGB、官方缩放裁剪，生成处理图和清单
-                ↓
-phone/annotate.py：在处理后的第一张参考图上点击 A、B
-                ↓
-run_baseline.py：仅用图片预测参考图的三维点图
-                ↓
-evaluate.py：读取 A/B 坐标，计算距离，与实测值比较
-```
-
-**当前是先预处理、再标注第一张参考图。** 讨论过的“自动遍历全部场景、逐张原图标注、再转换坐标”的流程尚未实现。不要把计划中的功能当成当前脚本行为；当前标注入口用 `--scene` 或 `--manifest` 指定场景，不带参数时依次标注所有尚未标注的场景。
-
-## 三、怎么拍照和测量
-
-1. 两个物体固定不动，选取清晰、可以再次找到的表面端点 A、B。可以在实物上贴纸并画小十字，以交点作为端点。
-2. 用尺子测量两个端点之间的空间直线距离，避免尺子弯曲或沿物体表面绕行。两点高度不同就量连接两点的斜线，不是水平投影距离。
-3. 记录数值并写明单位，例如 `43cm` 或 `17in`（不写单位按 inch）。单位转换不意味着手工测量精度达到 0.01 cm。
-4. 移开尺子和手，不改变物体位置，从不同位置拍照；保留共同可见区域，确保参考图能清楚看到两个端点。
-5. 保存未后期画点、未添加 A/B 文字的原照片。建议保持同一镜头、清晰对焦和稳定光照，传输时尽量保留原始文件。
-
-不需要使用画图软件在照片上加点。鼠标点击标注即可。若已经画了点，请把那份作为位置说明副本，模型使用未加点版本。
-
-### 本机 scene-001 的特殊情况
-
-目前 `raw/phone/scene-001/` 的 JPG 后来被手工添加了黑点和 A/B；`processed/phone/scene-001/` 保留了修改前生成的无黑点 PNG。本次已完成的测试使用后者。**不要以为 raw 和 processed 目前是同一版本，也不要重新用带黑点 JPG 准备正式模型输入。** 未来重建该场景前应恢复未修改原图。现有处理图和清单可以继续用于此次试跑。
-
-## 四、目录分别放什么
+If data are already processed and annotated, restore these directories under the project root and skip preprocessing:
 
 ```text
 data/
-├── raw/phone/
-│   ├── distances.conf
-│   ├── scene-001/                 # 场景目录直接放输入 JPG/PNG
-│   │   ├── view_001.jpg
-│   │   ├── view_002.jpg
-│   │   └── view_003.jpg
-│   └── scene-002/
-├── processed/phone/scene-001/
-│   ├── view_001.png               # 处理后的模型输入，不带后加标记
-│   ├── view_002.png
-│   └── view_003.png
-├── annotations/phone/
-│   ├── scene-001.json             # 参考图 A/B 像素坐标和实测距离
-│   └── scene-001.preview.png      # 带 A/B 的检查图，不输入模型
-└── manifests/phone/
-    └── scene-001.json             # 图片路径、顺序、尺寸和标注路径清单
-
-outputs/某次实验/
-├── run.json                      # 输入、模型版本、设备和推理时间
-├── reference_prediction.npz       # 参考图的三维点图和有效性掩码
-├── metrics.csv                   # 距离与误差表
-└── metrics.json                  # 评分结果
+  processed/{graspnet,phone,tartanair_v2}/...    # RGB inputs
+  annotations/{graspnet,phone,tartanair_v2}/...  # reference endpoints and metric targets
+  manifests/{graspnet,phone,tartanair_v2}/*.json # paths, reference view, dimensions, hashes
 ```
 
-`processed` 是模型实际读取的图片；`annotations` 是你指定的测量位置与标签；`manifest` 是自动生成的文件索引，告诉程序到哪里寻找图片和标签。无需手写 manifest。
+Also restore the Phone distance configuration (normally `data/raw/phone/distances.conf`, or the path recorded as `distance_config` in each manifest). Phone evaluation checks it against the saved annotations. Raw images are not required for evaluation, but this configuration is.
 
-当前没有单独的 `processed/.../previews/` 或 `points.json`；这些属于后续逐张原图标注方案。
+Manifest paths must resolve to the restored files. Directory names and the manifest's `source` field need not match: `tartanair_v2` is a processing-directory name, while its manifests may identify the source as `tartanair`. Do not rename a source merely to match a directory.
 
-## 五、运行环境
-
-所有命令在仓库根目录执行。本机为：
+For new Phone scenes, put unmarked originals in `data/raw/phone/scene-XXX/`, record the measured endpoint distance in `data/raw/phone/distances.conf`, then run:
 
 ```bash
-cd mapanything-close-range
+bash scripts/local.sh scripts/phone/prepare.py
+bash scripts/local.sh scripts/phone/annotate.py
 ```
 
-`bash scripts/local.sh ...` 是运行入口：先切换到项目根目录，再选择 Python，配置上游代码路径和缓存，最后运行指定脚本。
+Preparation handles image orientation, RGB conversion, resizing/cropping and manifest creation. Annotation selects the two endpoints on the **processed reference image** and writes JSON labels plus a preview; marked previews are not model inputs. Explicit distance units (`cm`, `mm`, `m`, `in`) are recommended; unitless values use inches. Annotation is interactive and requires a graphical display.
 
-Python 选择顺序为：`PYTHON_BIN` 指定的解释器 → 本项目 `.venv/bin/python` → 已激活的虚拟环境（VIRTUAL_ENV / CONDA_PREFIX） → 本项目 `.venv-baseline/bin/python`。
-
-默认使用项目 `.cache/huggingface` 和 `.cache/torch`；可通过 HF_HOME、TORCH_HOME 显式指定已有缓存。不要直接使用未安装依赖的 IDE 默认解释器。
-
-其他同学需根据 `third_party/map-anything/README.md` 安装匹配的依赖环境，设置自己的路径，例如：
+For already downloaded and extracted GraspNet data in `data/raw/graspnet/scenes/`:
 
 ```bash
-export PYTHON_BIN=/你的环境/bin/python
-export HF_HOME="$PWD/.cache/huggingface"
-export TORCH_HOME="$PWD/.cache/torch"
-```
-
-这不是一个已完成一键安装的跨机器环境。依赖安装遵循固定上游快照说明，未缓存的模型文件首次需要下载。上游版本来源见 `third_party/upstream.json`；权重固定为 `facebook/map-anything` 的 revision `a1d87e9086706fb9974f3be5a3e3a0ca5401c5aa`。
-
-## 六、从新照片开始操作
-
-### 1. 放照片，填写距离
-
-以新场景 `scene-002` 为例，照片放在 `data/raw/phone/scene-002/`。目录内只放模型输入图片，不放尺子记录图或标注预览。当前准备脚本支持 JPG、JPEG、PNG；HEIC 请先转换为保留原始内容的 JPEG/PNG。
-
-编辑 `data/raw/phone/distances.conf`：
-
-```ini
-# 所有值固定为 inch；以下 scene-021 数值仅作示例，应替换为实际测量值
-[distances]
-scene-001 = 17
-scene-002 = 25cm
-```
-
-一个场景默认一个固定物理点对和一个距离。目录名必须与 key 完全一致，距离必须为正的有限数字。
-
-### 2. 准备图片
-
-```bash
-bash scripts/local.sh scripts/phone/prepare.py --scene scene-021
-```
-
-脚本校正 EXIF 方向、转成 RGB，按这组图片的平均宽高比选择官方输入尺寸，再进行保持比例的缩放和必要裁剪。当前 scene-001 为 518×392，其他比例可能不同。清单记录的是处理图文件哈希，后续加载会检查它是否改变。
-
-第一张参考图按文件名排序决定，建议使用 view_001、view_002 这样的编号。
-
-已存在的 processed 场景或 manifest 不会被覆盖，以免破坏已有坐标。不要反复运行准备脚本；新一组数据使用新场景名。
-
-### 3. 点击两个测量点
-
-```bash
-bash scripts/local.sh scripts/phone/annotate.py --manifest data/manifests/phone/scene-021.json
-```
-
-程序读取配置中的实测距离，在窗口显示处理后的参考图。用左键先点端点 A，再点端点 B，两点选齐即保存。可用工具栏缩放查看细节，退出缩放模式后再选点；第二点确认前可用右键撤销。必须点击尺子实际测量的端点，不能随意换成白纸中心。
-
-输出位于 `data/annotations/phone/scene-002.json` 和 `scene-002.preview.png`。先查看预览确认圆点中心位置正确。模型输入图不会被绘制标记。
-
-重新选择：
-
-```bash
-bash scripts/local.sh scripts/phone/annotate.py --manifest data/manifests/phone/scene-021.json --overwrite
-```
-
-如果修改了 distances.conf，也需重新确认标注。评估会拒绝配置与已保存标签不一致的结果。坐标属于处理后图片，不能直接填原始大图坐标。
-
-### 4. 单图推理与评分
-
-```bash
-bash scripts/local.sh scripts/run_baseline.py --manifest data/manifests/phone/scene-021.json --mode single --output outputs/scene002_single_001
-bash scripts/local.sh scripts/evaluate.py --manifest data/manifests/phone/scene-021.json --run outputs/scene002_single_001
-```
-
-### 5. 多图推理与评分
-
-```bash
-bash scripts/local.sh scripts/run_baseline.py --manifest data/manifests/phone/scene-021.json --mode multi --output outputs/scene002_multi_001
-bash scripts/local.sh scripts/evaluate.py --manifest data/manifests/phone/scene-021.json --run outputs/scene002_multi_001
-```
-
-`single` 只输入参考图；`multi` 输入清单中全部图片，但仍评估同一参考图上的同一对点。当前不对三张图片分别评分。
-
-默认设备为 Mac MPS；有 NVIDIA GPU 时给推理命令加 `--device cuda`。CPU 可显式指定 `--device cpu`，可能很慢。输出目录已经存在时请换新的实验名。单纯修改点位可以复用同一份预测重新评分，但应保留旧标签/结果以便比较。
-
-## 七、现有 scene-001 快速复跑
-
-该场景已经预处理并保存参考图标注，无需重新准备。确认 preview 中的 A/B 后直接运行：
-
-```bash
-bash scripts/local.sh scripts/run_baseline.py --mode single --output outputs/phone_single_002
-bash scripts/local.sh scripts/evaluate.py --run outputs/phone_single_002
-bash scripts/local.sh scripts/run_baseline.py --mode multi --output outputs/phone_multi_002
-bash scripts/local.sh scripts/evaluate.py --run outputs/phone_multi_002
-```
-
-若要重新选点，运行 `bash scripts/local.sh scripts/phone/annotate.py --scene scene-001 --overwrite`。
-
-## 八、怎么看结果
-
-打开输出目录中的 metrics.csv：
-
-| 字段 | 含义 |
-|---|---|
-| reference_inch / reference_cm | 实测距离 |
-| predicted_inch / predicted_cm | 模型预测的点对距离 |
-| absolute_error_cm | 预测距离与实测距离之差的绝对值 |
-| relative_error_pct | 绝对误差除以实测距离，再乘 100% |
-| prediction_valid | 两点坐标、三维值和模型掩码是否有效 |
-| success_10pct | 是否有效且相对误差不超过 10% |
-| reason | 无效预测的原因 |
-
-内部统一使用米；展示同时提供 inch/cm。原模型输出的 pts3d 已含实际尺度，不重复乘尺度。不使用真实距离对预测结果缩放。不以附近点替换无效点，预测无效算失败。
-
-### 已完成的本机试验（2026-10-30）
-
-同一场景、第一张参考图同一对点，用户实测 17 inch（43.18 cm）：
-
-| 输入 | 预测 inch | 预测 cm | 绝对误差 cm | 相对误差 |
-|---|---:|---:|---:|---:|
-| 单图 | 28.18 | 71.57 | 28.39 | 65.74% |
-| 三图联合 | 26.68 | 67.77 | 24.59 | 56.95% |
-
-结果保存在 `outputs/phone_single_check_20261030/` 和 `outputs/phone_multi_check_20261030/`。两次预测有效，但均未达到 10% 误差标准。三图有所改善；这仅说明此场景的当前结果，不能代表模型整体表现，也不能确定误差原因。
-
-“流程跑通”和“预测准确”是两个不同结论。先检查点位、单位和模型输入，再讨论模型误差。
-
-## 九、GraspNet 如何共用这套流程
-
-手机标签来自尺子；GraspNet 标签来自 RGB 对齐的深度和相机内参。两者转换成统一清单与点对标签后，共用 run_baseline.py 和 evaluate.py。
-
-当前流程是下载原始场景、生成模型输入和距离标签，再批量检查与预测：
-
-```bash
-# 已下载并解压完成时跳过这一条
-bash scripts/local.sh scripts/graspnet/download_mirror.py
-
-# 默认扫描全部场景，选择三帧、生成十对距离标签
 bash scripts/local.sh scripts/graspnet/prepare.py
-
-# 检查输入，不加载模型权重
-bash scripts/local.sh scripts/predict_directory.py --input data/processed/graspnet --check-only
-
-# 实际预测，有标签时自动评估距离
-bash scripts/local.sh scripts/predict_directory.py --input data/processed/graspnet
 ```
 
-真实深度与相机内参用于生成距离标签；RGB-only 推理不将它们提供给模型。检查通过后还需抽查点位与标签，具体步骤见 [GraspNet 操作说明](scripts/graspnet/README.md)。
+GraspNet distances are generated from aligned depth and camera intrinsics, rather than manual clicks. TartanAir preparation is in `scripts/tartanair/prepare_v2.py`; inspect its `--help` for the raw-data layout and options. For the paper's processed TartanAir samples, restore the supplied processed data instead of regenerating a potentially different sample set. Depth, intrinsics, and poses are used offline for labels/sample construction, not as model inputs.
 
-## 十、脚本职责和后续工作
+Preparation refuses conflicting outputs to protect annotation coordinates. Missing images, stale manifests, or changed image hashes must be resolved before splitting; creating empty folders does not repair the data.
 
-脚本按数据来源分组：`scripts/phone/` 处理手机照片，`scripts/graspnet/` 处理 GraspNet，`scripts/tools/` 预留共用检查工具。预测与评估入口留在 `scripts/`，两类数据共用。底层共用函数放在 `src/close_range/`。
+## 5. Mixed-source split
 
-本次仅调整目录，没有改变数据格式或处理顺序：手机照片仍然先 prepare，再 annotate，然后 predict/evaluate。GraspNet 已提供三个下载入口和 prepare.py 预处理脚本，详见 [GraspNet 操作说明](scripts/graspnet/README.md)。
+For the reported experiment, restore the original `configs/local_mixed_split.json` **and its matching data**. Preserve that split for model comparison. To create a new experiment split:
 
-| 脚本 | 职责 |
-|---|---|
-| local.sh | 选择环境、设置缓存、启动 Python |
-| src/close_range/common.py | 文件读写、路径、版本、距离配置校验 |
-| phone/prepare.py | 默认扫描手机场景，也支持 --scene 指定场景 |
-| phone/annotate.py | 参考图 A/B 点击标注；默认依次标注未标注场景，--scene 指定单个 |
-| predict_directory.py | 遍历场景目录，自动选择单图/多图预测并评估 |
-| tools/ | 共用检查工具预留目录 |
-| run_baseline.py | RGB-only 模型预测，不读取标签 |
-| evaluate.py | 读取预测和标签，计算测距误差 |
-| graspnet/download.py | 下载官方包、选择场景解压 |
-| graspnet/prepare.py | 原始 RGB-D 数据预处理与自动点对标签生成 |
-| graspnet/download_all.py | 下载全部官方场景包并解压 |
-| graspnet/download_mirror.py | 下载完整场景镜像、校验并解压 |
+```bash
+bash scripts/local.sh scripts/tools/make_split.py \
+  --manifests data/manifests/graspnet data/manifests/phone data/manifests/tartanair_v2 \
+  --output configs/new_mixed_split.json \
+  --seed 443
+```
 
-后续计划：默认扫描各场景并逐张原图标注、指定场景重新标注、精确记录缩放裁剪坐标转换、逐视图评估、实现 A/B 和训练流程。以上均不应视为已完成。
+The output must not already exist. Sources are read dynamically from JSON. Independent groups use `split_group` when provided, otherwise original scene and trajectory information. GraspNet scenes 0100–0189 are held out for testing; the earlier scenes use an 80/20 train/validation split. Other sources use approximately 70/15/15 by independent group. Development scenes are reserved for validation. Image hashes and group identities are checked for cross-split leakage. Validation can take time because files and hashes are checked.
 
-原始图、处理图、大型权重和实验输出默认不提交 Git。共享数据应使用单独的数据存储方式；正式实验需要按场景划分训练/验证/测试集。
+The paper's split contains:
 
-分来源操作说明：[手机照片](scripts/phone/README.md)、[GraspNet](scripts/graspnet/README.md)。
+| Source | Train samples | Validation samples | Test samples | Test pairs |
+|---|---:|---:|---:|---:|
+| GraspNet | 80 | 20 | 90 | 900 |
+| Phone | 42 | 9 | 9 | 9 |
+| TartanAir | 72 | 10 | 14 | 130 |
+| Total | 194 | 39 | 113 | 1,039 |
 
-## 直接运行距离测试
+TartanAir samples come from a 4/1/1 trajectory split; multiple samples/pairs within one trajectory are not independent scenes. The selected distance segments are approximately 5–100 cm, so this set is not a comprehensive long-range benchmark.
 
-在 PyCharm 中打开 `src/close_range/main.py`，修改 `TEST_ARGS` 数组并运行，使用项目 `.venv` 解释器。
-数组依次为：模型类型、modelA_dir、modelB_dir、modelAB_dir、场景 manifest、权重文件、输入模式、设备、输出根目录。
-指定 A 只加载 A 目录，指定 B 只加载 B 目录；AB 使用联合训练后的 AB 目录，不自动拼接单独训练的 A/B。
-`baseline` 使用原始模型；`single` 只用参考图，`multi` 使用全部视图，`both` 分别测试两种输入。
-模型只接收 RGB；点坐标用于读取预测三维点，实测距离只参与评分，不进行真实尺度对齐。
-每次在输出根目录自动新建带时间戳的子目录，包含 summary.json、各输入模式的 metrics.csv 和三维预测。
-此入口只测试选择的模型；比较原模型时将数组首项改为 baseline 再运行。
+## 6. Train A, B, and AB
+
+The staged runner first times one epoch of each variant, then starts fresh A/B runs of 30 epochs each, merges their selected adapter weights, and trains AB for 10 epochs:
+
+```bash
+bash scripts/local.sh -u scripts/tools/run_training_stages.py \
+  --split configs/local_mixed_split.json \
+  --run-root checkpoints/my_run \
+  --device mps \
+  --learning-rate 0.0005 \
+  --validation-interval 3 \
+  --seed 443
+```
+
+Use a new run directory. Benchmark checkpoints do not initialize the formal A/B runs. Outputs include `benchmark/`, `train/A/`, `train/B/`, `AB_init/`, `train/AB/`, and `timings.json`. Each epoch prints timing. Main training uses AdamW, zero weight decay, gradient clipping at 1.0, and validation every three epochs plus the final epoch. Best checkpoints minimize aggregate validation **mean relative error**, not test error or validation loss.
+
+For an individual run:
+
+```bash
+bash scripts/local.sh -u src/close_range/training/main.py \
+  --variant B \
+  --split configs/local_mixed_split.json \
+  --output-dir checkpoints/my_B \
+  --device mps --epochs 30 --learning-rate 0.0005 \
+  --consistency-weight 0.1 --validation-interval 3 --seed 443
+```
+
+`--init-from` loads adapter weights with a new optimizer; `--resume` loads a full training checkpoint. They are different operations. `--no-encoder-cache` disables the default cache for comparisons. The cache is temporary and process-local; it is not a persistent trained model. B/AB can require substantially more memory and time than A despite training few parameters, because gradients pass through the fusion network.
+
+Each variant directory contains:
+
+- `model_best.pt` and `model.pt`: selected and latest inference adapter exports.
+- `model_config.json`: adapter architecture and pinned base model revision.
+- `training_config.json`: training settings.
+- `checkpoints/best.pt`, `checkpoints/latest.pt`: full training-state checkpoints for resuming.
+- `metrics/epoch_*.json`: recorded training/validation metrics and timings.
+
+Share adapter weights **with their configuration**, not a weight file alone. Repeated epochs reuse memory; the number of epochs does not multiply simultaneous GPU memory demand.
+
+## 7. Evaluate held-out data
+
+For existing trained weights, no retraining is needed. Run a preflight first:
+
+```bash
+bash scripts/local.sh scripts/tools/run_evaluation_stages.py \
+  --train-root checkpoints/staged_20261127_034806/train \
+  --split configs/local_mixed_split.json \
+  --name paper_test_recheck --device mps --seed 443 --dry-run
+```
+
+Then run the same command without `--dry-run`. For your new training run, replace `--train-root` with `checkpoints/my_run/train`.
+
+The runner reads only the split's `test` entries and evaluates baseline, A, B, and AB with single-image and full multi-view input. Here **M0 = baseline/single** and **M1 = baseline/multi**; these are input conditions, not extra trained adapters. It then evaluates subset stability with the same reference endpoints, subset sizes 2 and 3, a maximum of six sampled subsets, and inclusion of the full group.
+
+Outputs are under `outputs/eval/<name>/`:
+
+- `results.csv`: per-pair accuracy and validity.
+- `summary.csv`: accuracy by source, model, mode, and distance bin.
+- `stability/results.csv`, `stability/stability_scenes.csv`, `stability/stability_summary.csv`: subset predictions and stability summaries.
+- `evaluation_inputs.json`: weight/config/split fingerprints and settings.
+- `predictions/`: large reusable geometry outputs.
+
+Use a new evaluation name when weights, split, or protocol change. The runner checks fingerprints before reusing results.
+
+**Metric definitions:** relative error is `abs(predicted - true) / true`. Median relative error uses valid predictions. `within_20pct` is the paper's Success@20%; `within_10pct` and legacy `success_10pct` fields report the stricter 10% threshold. Invalid predictions count as failures among processed eligible pairs. Entire failed scenes are reported separately by the summarizer: require `failed_scenes=0` before treating the summary as a complete test-set result. CV uses population standard deviation divided by mean prediction for each endpoint pair, then reports the median across pairs; pairs with fewer than two valid subset predictions are excluded. Low CV means agreement, not necessarily accuracy.
+
+## 8. Main paper results
+
+Multi-view median relative error (%), as reported in the final paper:
+
+| Source | Baseline | A | B | AB |
+|---|---:|---:|---:|---:|
+| GraspNet | 396.7 | 11.2 | 118.4 | 10.3 |
+| Phone | 70.7 | 5.9 | 33.3 | 35.4 |
+| TartanAir | 13.3 | 18.0 | 14.6 | 17.5 |
+
+A substantially improves the selected GraspNet and Phone measurements. AB is not uniformly better than A; TartanAir shows negative transfer for A/AB. Stability improvements do not guarantee accuracy improvements. Phone has only nine test scenes, and TartanAir has only one held-out trajectory. These results do not establish general preservation of long-distance geometry.
+
+The main training run is `staged_20261127_034806`; its selected epochs are A/30, B/21, and AB/3. Reproduction requires the matching split, processed images, annotations, base revision, and adapter checkpoints. The paper's additional fixed-scale, learning-rate, and consistency-weight comparisons are separate experiments; the main evaluation runner does not automatically reproduce every paper table. A consistency-weight ablation requires separately trained checkpoints, not changing lambda during evaluation.
+
+## 9. Checks and troubleshooting
+
+```bash
+bash scripts/local.sh -m unittest discover -s tests
+```
+
+Some checks require installed model dependencies; this is not a substitute for a complete data and checkpoint validation. `scripts/tools/check_encoder_cache.py` provides a dedicated cache comparison entry point.
+
+- **Missing data:** restore all paths referenced by the split and manifests, including annotations.
+- **Output exists:** use a new output directory or explicitly resume; do not delete useful checkpoints merely to bypass a guard.
+- **Out of memory:** confirm the current trainer is used. Encoder caching and B/AB group recomputation reduce cost but do not guarantee a fit on every GPU. Exiting a previous training subprocess normally releases its GPU allocations.
+- **Different results:** compare checkpoint and split hashes, image/annotation versions, input mode, subset seed, validity policy, and software/device versions before comparing metrics.
+
+## 10. Upstream code and attribution
+
+This project builds on MapAnything and UniCeption. Preserve upstream notices and licenses in `third_party/map-anything/LICENSE` and `third_party/uniception/licenses/`. The vendored MapAnything revision is recorded in `third_party/upstream.json`; pretrained weight revision is recorded separately in model configuration. GraspNet and TartanAir retain their original dataset terms. A source archive omits version-control metadata, but does not change code attribution or any course-required disclosure of tool assistance.
